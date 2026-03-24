@@ -10,6 +10,7 @@
 
 
 import csv
+import os
 import matplotlib.pyplot as plt
 import tensorflow as tf
 import numpy as np
@@ -499,6 +500,116 @@ def power_loss(h_rt, h_meas, return_pow=False):
 
     return loss
 
+
+def _weighted_reduce_mean(values, weights):
+    values = tf.cast(values, tf.float32)
+    weights = tf.cast(weights, tf.float32)
+    return tf.math.divide_no_nan(tf.reduce_sum(values * weights), tf.reduce_sum(weights))
+
+
+def uncertainty_weights_from_measurement(h_meas, min_weight=0.25, max_weight=4.0):
+    """Build per-sample reliability weights from measured CIR peakiness.
+
+    Larger peak-to-mean ratio means cleaner paths and receives higher weight.
+    Weights are normalized to have mean ~= 1 and then clipped.
+
+    Input
+    -----
+    h_meas : [batch_size, num_subcarriers], tf.complex
+        Measured channel frequency response
+
+    min_weight : float
+        Lower clip for weights
+
+    max_weight : float
+        Upper clip for weights
+
+    Output
+    ------
+    : [batch_size], tf.float
+        Per-sample weights
+    """
+    h_t, _ = freq2time(h_meas)
+    pdp = tf.square(tf.abs(h_t))
+
+    peak = tf.reduce_max(pdp, axis=-1)
+    avg = tf.reduce_mean(pdp, axis=-1)
+    quality = tf.math.divide_no_nan(peak, avg + 1e-12)
+
+    weights = tf.math.divide_no_nan(quality, tf.reduce_mean(quality) + 1e-12)
+    weights = tf.clip_by_value(weights, min_weight, max_weight)
+    return tf.stop_gradient(weights)
+
+
+def path_level_loss(h_rt, h_meas, return_per_sample=False):
+    """Path-aware loss in delay domain based on normalized PDP L1 distance."""
+    h_rt_t, _ = freq2time(h_rt)
+    h_meas_t, _ = freq2time(h_meas)
+
+    pdp_rt = tf.square(tf.abs(h_rt_t))
+    pdp_meas = tf.square(tf.abs(h_meas_t))
+
+    pdp_rt = tf.math.divide_no_nan(pdp_rt, tf.reduce_sum(pdp_rt, axis=-1, keepdims=True))
+    pdp_meas = tf.math.divide_no_nan(pdp_meas, tf.reduce_sum(pdp_meas, axis=-1, keepdims=True))
+
+    per_sample = tf.reduce_mean(tf.abs(pdp_rt - pdp_meas), axis=-1)
+    if return_per_sample:
+        return per_sample
+    return tf.reduce_mean(per_sample)
+
+
+def calibration_composite_loss(
+    h_rt,
+    h_meas,
+    lambda_ds=1.0,
+    lambda_pow=1.0,
+    lambda_path=0.0,
+    use_uncertainty_aware=False,
+    uncertainty_min_weight=0.25,
+    uncertainty_max_weight=4.0,
+):
+    """Composite training loss with optional uncertainty-aware weighting.
+
+    The base objective remains delay-spread + power SMAPE losses. A path-level
+    PDP-shape term can be added through ``lambda_path``.
+    """
+    h_rt_t, t_rt = freq2time(h_rt)
+    ds_rt = rms_delay_spread(h_rt_t, t_rt * 1e9)
+
+    h_meas_t, t_meas = freq2time(h_meas)
+    ds_meas = rms_delay_spread(h_meas_t, t_meas * 1e9)
+
+    ds_per_sample = tf.math.divide_no_nan(
+        tf.abs(ds_rt - ds_meas),
+        tf.stop_gradient(ds_meas + ds_rt),
+    )
+
+    pow_rt = total_power(h_rt)
+    pow_meas = total_power(h_meas)
+    pow_per_sample = tf.math.divide_no_nan(
+        tf.abs(pow_rt - pow_meas),
+        tf.stop_gradient(pow_meas + pow_rt),
+    )
+
+    path_per_sample = path_level_loss(h_rt, h_meas, return_per_sample=True)
+
+    if use_uncertainty_aware:
+        weights = uncertainty_weights_from_measurement(
+            h_meas,
+            min_weight=uncertainty_min_weight,
+            max_weight=uncertainty_max_weight,
+        )
+    else:
+        weights = tf.ones_like(ds_per_sample, dtype=tf.float32)
+
+    loss_ds = _weighted_reduce_mean(ds_per_sample, weights)
+    loss_pow = _weighted_reduce_mean(pow_per_sample, weights)
+    loss_path = _weighted_reduce_mean(path_per_sample, weights)
+
+    loss_total = lambda_ds * loss_ds + lambda_pow * loss_pow + lambda_path * loss_path
+    weight_mean = tf.reduce_mean(weights)
+    return loss_total, loss_ds, loss_pow, loss_path, weight_mean
+
 def mse_power_scaling_factor(h_rt, h_meas):
     """Scaling factor alpha that minimizes:
         sum_i (pow_rt_i - alpha*pow_meas_i)^2
@@ -586,13 +697,29 @@ def serialize_traced_paths(rx_pos, h_meas, traced_paths, squeeze_target_dim):
         Serialized traced paths
     """
 
-    # Map Paths objects to a single dictionary of tensor
-    dict_list_ = [x.to_dict() for x in traced_paths]
+    # Sionna 0.19.x returns additional (e.g., RIS) path groups. We only keep
+    # the first three paths (spec/diff/scat) and corresponding tmp data.
+    path_dicts_ = []
+    tmp_path_dicts_ = []
+    for x in traced_paths:
+        d = x.to_dict()
+        if 'k_i' in d:
+            tmp_path_dicts_.append(d)
+        else:
+            path_dicts_.append(d)
+
+    if len(path_dicts_) < 3 or len(tmp_path_dicts_) < 3:
+        raise ValueError("Unexpected trace_paths() structure. Need >=3 path groups and >=3 tmp path groups.")
+
+    dict_list_ = [path_dicts_[0], path_dicts_[1], path_dicts_[2],
+                  tmp_path_dicts_[0], tmp_path_dicts_[1], tmp_path_dicts_[2]]
 
     # Target axis index
     target_axis = {'a' : 0,
+                   'doppler' : 0,
                    'tau' : 0,
                    'mask' : 0,
+                   'targets_sources_mask' : 0,
                    'objects' : 1,
                    'phi_r' : 0,
                    'phi_t' : 0,
@@ -735,6 +862,7 @@ def deserialize_paths_as_tensor_dicts(serialized_item):
 
     # Fields names and types
     paths_fields_dtypes = {'a' : tf.complex64,
+                           'doppler' : tf.float32,
                            'mask' : tf.bool,
                            'normalize_delays' : tf.bool,
                            'objects' : tf.int32,
@@ -743,6 +871,7 @@ def deserialize_paths_as_tensor_dicts(serialized_item):
                            'reverse_direction' : tf.bool,
                            'sources' : tf.float32,
                            'targets' : tf.float32,
+                           'targets_sources_mask' : tf.bool,
                            'tau' : tf.float32,
                            'theta_r' : tf.float32,
                            'theta_t' : tf.float32,
@@ -771,7 +900,6 @@ def deserialize_paths_as_tensor_dicts(serialized_item):
     members_dtypes.update({'scat-' + k : paths_fields_dtypes[k] for k in paths_fields_dtypes})
     members_dtypes.update({'tmp-spec-' + k : tmp_paths_fields_dtypes[k] for k in tmp_paths_fields_dtypes})
     members_dtypes.update({'tmp-diff-' + k : tmp_paths_fields_dtypes[k] for k in tmp_paths_fields_dtypes})
-    members_dtypes.update({'tmp-scat-' + k : tmp_paths_fields_dtypes[k] for k in tmp_paths_fields_dtypes})
     members_dtypes.update({'tmp-scat-' + k : tmp_paths_fields_dtypes[k] for k in tmp_paths_fields_dtypes})
 
     # Add the receiver position
@@ -827,6 +955,9 @@ def tensor_dicts_to_traced_paths(scene, tensor_dicts):
     scat_paths : Paths
         Scattered paths
 
+    ris_paths : Paths
+        RIS paths (empty placeholder for datasets generated without RIS paths).
+
     spec_paths_tmp : PathsTmpData
         Additional data required to compute the EM fields of the specular
         paths
@@ -838,6 +969,10 @@ def tensor_dicts_to_traced_paths(scene, tensor_dicts):
     scat_paths_tmp : PathsTmpData
         Additional data required to compute the EM fields of the scattered
         paths
+
+    ris_paths_tmp : PathsTmpData
+        Additional data for RIS paths (empty placeholder for datasets generated
+        without RIS paths).
     """
 
     sources = tensor_dicts[0]['sources']
@@ -861,7 +996,67 @@ def tensor_dicts_to_traced_paths(scene, tensor_dicts):
     scat_tmp_paths = PathsTmpData(sources, targets, scene.dtype)
     scat_tmp_paths.from_dict(tensor_dicts[5])
 
-    return (spec_paths, diff_paths, scat_paths, spec_tmp_paths, diff_tmp_paths, scat_tmp_paths)
+    # Build empty RIS placeholders for Sionna versions expecting them in
+    # ``Scene.compute_fields``.
+    def _empty_paths_like(paths):
+        axis_to_empty = {'a' : -1,
+                         'doppler' : -1,
+                         'mask' : -1,
+                         'objects' : -1,
+                         'phi_r' : -1,
+                         'phi_t' : -1,
+                         'tau' : -1,
+                         'theta_r' : -1,
+                         'theta_t' : -1,
+                         'targets_sources_mask' : -1,
+                         'vertices' : -2}
+        d = paths.to_dict()
+        for k, a in axis_to_empty.items():
+            if k not in d:
+                continue
+            t = d[k]
+            r = len(t.shape)
+            dim = r + a
+            sl = [slice(None)]*r
+            sl[dim] = slice(0,0)
+            d[k] = t[tuple(sl)]
+        p = Paths(sources, targets, scene)
+        p.from_dict(d)
+        return p
+
+    def _empty_tmp_paths_like(tmp_paths):
+        axis_to_empty = {'k_i' : -2,
+                         'k_r' : -2,
+                         'k_rx' : -2,
+                         'k_tx' : -2,
+                         'normals' : -2,
+                         'scat_2_target_dist' : -1,
+                         'scat_k_s' : -2,
+                         'scat_last_k_i' : -2,
+                         'scat_last_normals' : -2,
+                         'scat_last_objects' : -1,
+                         'scat_last_vertices' : -2,
+                         'scat_src_2_last_int_dist' : -1,
+                         'total_distance' : -1}
+        d = tmp_paths.to_dict()
+        for k, a in axis_to_empty.items():
+            if k not in d:
+                continue
+            t = d[k]
+            r = len(t.shape)
+            dim = r + a
+            sl = [slice(None)]*r
+            sl[dim] = slice(0,0)
+            d[k] = t[tuple(sl)]
+        p = PathsTmpData(sources, targets, scene.dtype)
+        p.from_dict(d)
+        return p
+
+    ris_paths = _empty_paths_like(spec_paths)
+    ris_tmp_paths = _empty_tmp_paths_like(spec_tmp_paths)
+
+    return (spec_paths, diff_paths, scat_paths, ris_paths,
+            spec_tmp_paths, diff_tmp_paths, scat_tmp_paths, ris_tmp_paths)
 
 def pad_traced_paths(traced_paths, max_num_paths_spec, max_num_paths_diff, max_num_paths_scat):
     """
@@ -914,7 +1109,9 @@ def pad_traced_paths(traced_paths, max_num_paths_spec, max_num_paths_diff, max_n
     ### Function that pads a `Paths` object
     def _pad_paths(paths, max_num_paths):
         axis_to_pad = {'mask' : -1,
+                       'targets_sources_mask' : -1,
                        'objects' : -1,
+                       'doppler' : -1,
                        'phi_r' : -1,
                        'phi_t' : -1,
                        'tau' : -1,
@@ -939,7 +1136,7 @@ def pad_traced_paths(traced_paths, max_num_paths_spec, max_num_paths_diff, max_n
             paddings = [[0,0]]*r
             paddings[dim] = [0,padding_size]
 
-            if k == 'mask':
+            if k in ['mask', 'targets_sources_mask']:
                 t = tf.pad(t, paddings, constant_values=False) # Mask the paths added for padding
             elif k == 'tau':
                 t = tf.pad(t, paddings, constant_values=-1.)
@@ -991,15 +1188,24 @@ def pad_traced_paths(traced_paths, max_num_paths_spec, max_num_paths_diff, max_n
 
         return tmp_paths
 
+    has_ris = len(traced_paths) >= 8
+    if has_ris:
+        spec_in, diff_in, scat_in, ris_in, tmp_spec_in, tmp_diff_in, tmp_scat_in, tmp_ris_in = traced_paths
+    else:
+        spec_in, diff_in, scat_in, tmp_spec_in, tmp_diff_in, tmp_scat_in = traced_paths
+
     # Tiling the paths
-    spec_paths = _pad_paths(traced_paths[0], max_num_paths_spec)
-    diff_paths = _pad_paths(traced_paths[1], max_num_paths_diff)
-    scat_paths = _pad_paths(traced_paths[2], max_num_paths_scat)
+    spec_paths = _pad_paths(spec_in, max_num_paths_spec)
+    diff_paths = _pad_paths(diff_in, max_num_paths_diff)
+    scat_paths = _pad_paths(scat_in, max_num_paths_scat)
 
     # Tiling the additional data paths
-    tmp_spec_paths = _pad_tmp_paths(traced_paths[3], max_num_paths_spec)
-    tmp_diff_paths = _pad_tmp_paths(traced_paths[4], max_num_paths_diff)
-    tmp_scat_paths = _pad_tmp_paths(traced_paths[5], max_num_paths_scat)
+    tmp_spec_paths = _pad_tmp_paths(tmp_spec_in, max_num_paths_spec)
+    tmp_diff_paths = _pad_tmp_paths(tmp_diff_in, max_num_paths_diff)
+    tmp_scat_paths = _pad_tmp_paths(tmp_scat_in, max_num_paths_scat)
+
+    if has_ris:
+        return spec_paths, diff_paths, scat_paths, ris_in, tmp_spec_paths, tmp_diff_paths, tmp_scat_paths, tmp_ris_in
 
     return spec_paths, diff_paths, scat_paths, tmp_spec_paths, tmp_diff_paths, tmp_scat_paths
 
@@ -1064,15 +1270,15 @@ def batchify(traced_paths_dicts):
     return traced_paths_dicts
 
 def split_dataset(dataset, dataset_size, training_set_size, validation_set_size,
-                  test_set_size, shuffle_seed=42):
+                  test_set_size, shuffle_seed=42, split_mode="spatial",
+                  spatial_axis=1, spatial_train_side="low", position_item_index=0):
     r"""
-    Splits the dataset by taking the first ``training_set_size`` elements to form
-    the training set, and the last ``validation_set_size`` and ``test_set_size``
-    elements to form the validation and test sets, respectively.
+    Splits a dataset into training/validation/test subsets.
 
-    The dataset is first shuffled using ``shuffle_seed`` as seed for the random
-    number generator. Multiple calls to this function using the same seed leads
-    to the same subsets to be created.
+    By default, this function performs a spatial split, i.e., examples are sorted
+    according to one coordinate axis of the receiver position and contiguous
+    spatial regions are assigned to different subsets. This avoids spatial leakage
+    between train and test sets.
 
     Input
     ------
@@ -1080,20 +1286,34 @@ def split_dataset(dataset, dataset_size, training_set_size, validation_set_size,
         Dataset to split
 
     dataset_size : int
-        Size of the dataset to split
+        Number of examples to consider from ``dataset``
 
     training_set_size : int
-        Size of the training subset to create
+        Size of the training subset
 
     validation_set_size : int
-        Size of the validation subset to create
+        Size of the validation subset
 
     test_set_size : int
-        Size of the test subset to create
+        Size of the test subset
 
     shuffle_seed : int
-        Seed for shuffling the dataset before splitting.
-        Defaults to 42.
+        Seed used when ``split_mode='random'``. Defaults to 42.
+
+    split_mode : str
+        Either ``'spatial'`` or ``'random'``. Defaults to ``'spatial'``.
+
+    spatial_axis : int
+        Coordinate axis used for spatial sorting. 0=x, 1=y, 2=z.
+        Defaults to 1.
+
+    spatial_train_side : str
+        Side of the axis assigned to training set. Either ``'low'`` or ``'high'``.
+        Defaults to ``'low'``.
+
+    position_item_index : int
+        Index in each dataset element where receiver position tensor is stored.
+        Defaults to 0.
 
     Output
     -------
@@ -1107,17 +1327,89 @@ def split_dataset(dataset, dataset_size, training_set_size, validation_set_size,
         Test subset
     """
 
-    # Not reshuffle after each iteration to ensure that multiple calls to this
-    # function leads to the same subsets to be created, assuming that the same
-    # seed is used.
-    tf.random.set_seed(42)
-    shuffled_dataset = dataset.shuffle(256, seed=shuffle_seed,
-                                       reshuffle_each_iteration=False)
+    total_required = training_set_size + validation_set_size + test_set_size
+    if total_required > dataset_size:
+        raise ValueError(f"Requested split sizes ({total_required}) exceed dataset_size ({dataset_size}).")
 
-    training_set = shuffled_dataset.take(training_set_size)
-    test_validation_set = shuffled_dataset.skip(dataset_size-validation_set_size-test_set_size)
-    validation_set = test_validation_set.take(validation_set_size)
-    test_set = test_validation_set.skip(validation_set_size)
+    split_mode = os.environ.get("DIFF_RT_SPLIT_MODE", split_mode)
+    split_mode = split_mode.lower()
+    if split_mode not in ["spatial", "random"]:
+        raise ValueError(f"Unsupported split_mode: {split_mode}")
+
+    if split_mode == "random":
+        # Not reshuffle after each iteration to ensure deterministic subsets.
+        tf.random.set_seed(42)
+        shuffled_dataset = dataset.take(dataset_size).shuffle(
+            256,
+            seed=shuffle_seed,
+            reshuffle_each_iteration=False,
+        )
+
+        training_set = shuffled_dataset.take(training_set_size)
+        test_validation_set = shuffled_dataset.skip(dataset_size-validation_set_size-test_set_size)
+        validation_set = test_validation_set.take(validation_set_size)
+        test_set = test_validation_set.skip(validation_set_size)
+        return training_set, validation_set, test_set
+
+    if spatial_axis not in [0, 1, 2]:
+        raise ValueError(f"spatial_axis must be 0, 1, or 2. Received: {spatial_axis}")
+    if spatial_train_side not in ["low", "high"]:
+        raise ValueError(f"spatial_train_side must be 'low' or 'high'. Received: {spatial_train_side}")
+
+    # Materialize the coordinate used for spatial ordering while keeping
+    # original dataset element indices for deterministic subsetting.
+    sample_indices = []
+    axis_values = []
+    for i, item in enumerate(dataset.take(dataset_size)):
+        if not isinstance(item, (tuple, list)):
+            raise TypeError("Dataset elements must be tuple/list to extract receiver positions.")
+
+        rx_pos = item[position_item_index]
+        if tf.rank(rx_pos) != 1:
+            raise ValueError("Receiver position tensor must have rank 1 (shape [3]).")
+
+        if rx_pos.shape[0] is not None and rx_pos.shape[0] <= spatial_axis:
+            raise ValueError(f"Receiver position has insufficient size for axis {spatial_axis}.")
+
+        sample_indices.append(i)
+        axis_values.append(float(rx_pos[spatial_axis].numpy()))
+
+    if len(sample_indices) < total_required:
+        raise ValueError(
+            f"Extracted only {len(sample_indices)} samples, but {total_required} are required by split sizes."
+        )
+
+    sample_indices = np.asarray(sample_indices, dtype=np.int64)
+    axis_values = np.asarray(axis_values, dtype=np.float32)
+
+    order = np.argsort(axis_values)
+    ordered_indices = sample_indices[order]
+
+    if spatial_train_side == "high":
+        ordered_indices = ordered_indices[::-1]
+
+    train_ids = ordered_indices[:training_set_size]
+    remain_ids = ordered_indices[training_set_size:training_set_size+validation_set_size+test_set_size]
+    val_ids = remain_ids[:validation_set_size]
+    test_ids = remain_ids[validation_set_size:]
+
+    def _subset_from_ids(ids):
+        ids = tf.constant(ids, dtype=tf.int64)
+        values = tf.ones_like(ids, dtype=tf.int32)
+        table = tf.lookup.StaticHashTable(
+            tf.lookup.KeyValueTensorInitializer(ids, values),
+            default_value=0,
+        )
+
+        indexed_ds = dataset.take(dataset_size).enumerate()
+
+        subset = indexed_ds.filter(lambda idx, _: table.lookup(idx) > 0)
+        subset = subset.map(lambda _, example: example, num_parallel_calls=tf.data.AUTOTUNE)
+        return subset
+
+    training_set = _subset_from_ids(train_ids)
+    validation_set = _subset_from_ids(val_ids)
+    test_set = _subset_from_ids(test_ids)
 
     return training_set, validation_set, test_set
 
@@ -1293,12 +1585,18 @@ def ds_ray_trace(scene, scaling_factor, params, test_set, batch_size,
         # Evaluate
         eval_quantities = evaluation_step(rx_pos_, h_meas_, traced_paths)
         h_rt_, h_meas_ = eval_quantities
-        h_rt.append(h_rt_)
-        h_meas.append(h_meas_)
-        rx_pos.append(rx_pos_)
-    rx_pos = tf.concat(rx_pos, axis=0)
-    h_rt = tf.concat(h_rt, axis=0)
-    h_meas = tf.concat(h_meas, axis=0)
+
+        # Keep aggregation on CPU to avoid GPU OOM when concatenating large
+        # evaluation sets.
+        with tf.device('/CPU:0'):
+            h_rt.append(tf.identity(h_rt_))
+            h_meas.append(tf.identity(h_meas_))
+            rx_pos.append(tf.identity(rx_pos_))
+
+    with tf.device('/CPU:0'):
+        rx_pos = tf.concat(rx_pos, axis=0)
+        h_rt = tf.concat(h_rt, axis=0)
+        h_meas = tf.concat(h_meas, axis=0)
 
     return rx_pos, h_rt, h_meas
 
