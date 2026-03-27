@@ -1,2 +1,29 @@
-.ipynb_checkpoints
-__pycache__
+# Notebook and Python caches
+.ipynb_checkpoints/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Generated data and experiment outputs
+data/*
+results/*
+checkpoints/*
+tb_logs/
+repro018_clean/
+*.tfevents*
+*.pkl
+
+# Executed notebooks and editor noise
+*.executed.ipynb
+.DS_Store
+Thumbs.db

@@ -206,6 +206,7 @@ def parse_args():
     p.add_argument("--uncertainty-max-weight", type=float, default=4.0)
 
     p.add_argument("--output-dir", type=str, default="/home/sonder/Project/rt_diffusion_cir/outputs/diff_rt_retrain")
+    p.add_argument("--training-tag", type=str, default="")
     p.add_argument("--skip-train", action="store_true")
     p.add_argument("--force", action="store_true")
     return p.parse_args()
@@ -230,6 +231,10 @@ def main():
         params = json.load(f)
 
     split_modes = ["random", "spatial"]
+    tag = args.training_tag.strip()
+    if tag and any(c.isspace() for c in tag):
+        raise ValueError("--training-tag must not contain whitespace")
+    tag_part = f"_{tag}" if tag else ""
 
     plan_rows = []
     for split_mode in split_modes:
@@ -240,7 +245,7 @@ def main():
                     steps = int(round(args.base_iterations * (8.0 / bs)))
                 else:
                     steps = args.base_iterations
-                train_name = f"{cfg.base_name}_{split_mode}_s{seed}"
+                train_name = f"{cfg.base_name}{tag_part}_{split_mode}_s{seed}"
                 ckpt_path = ckpt_dir / train_name
                 plan_rows.append({
                     "split_mode": split_mode,
@@ -300,7 +305,7 @@ def main():
 
         for seed in seeds:
             for cfg in MODEL_CFGS:
-                train_name = f"{cfg.base_name}_{split_mode}_s{seed}"
+                train_name = f"{cfg.base_name}{tag_part}_{split_mode}_s{seed}"
                 ckpt_path = ckpt_dir / train_name
                 if not ckpt_path.exists():
                     print(f"[warn] missing ckpt for eval: {ckpt_path}")
@@ -387,6 +392,7 @@ def main():
             "uncertainty_min_weight": args.uncertainty_min_weight,
             "uncertainty_max_weight": args.uncertainty_max_weight,
         },
+        "training_tag": tag,
         "eval_csv": str(eval_csv),
         "sig_json": str(sig_json),
         "sig_csv": str(sig_csv),
