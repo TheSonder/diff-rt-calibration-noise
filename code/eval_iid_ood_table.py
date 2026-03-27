@@ -22,6 +22,7 @@ from utils import (
 )
 from trainable_materials import TrainableMaterials
 from neural_materials import NeuralMaterials
+from hybrid_materials import HybridMaterials
 
 
 def evaluate_errors(scene, scaling_factor, params, test_set, batch_size, test_set_size, num_subcarriers, bandwidth, scattering):
@@ -158,6 +159,42 @@ def eval_neural(params, test_set, args):
     return summarize_errors(power_err, ds_err)
 
 
+def eval_hybrid(params, test_set, args):
+    scene = init_scene(params["scene_name"], use_tx_array=True)
+    place_transmitter_arrays(scene, [1, 2])
+    instantiate_receivers(scene, args.batch_size)
+
+    num_objects = len(scene.objects)
+    hybrid_mat = HybridMaterials(
+        scene,
+        num_objects=num_objects,
+        embedding_size=args.hybrid_embedding_size,
+        pos_encoding_size=args.hybrid_pos_encoding_size,
+        object_embedding_size=args.hybrid_object_embedding_size,
+        residual_hidden_units=args.hybrid_hidden_units,
+        residual_hidden_layers=args.hybrid_hidden_layers,
+        residual_scale_eps=args.hybrid_residual_scale_eps,
+        residual_scale_sigma=args.hybrid_residual_scale_sigma,
+        learn_scattering=False,
+    )
+    hybrid_mat(tf.zeros([1], tf.int32), tf.zeros([1, 3], tf.float32))
+    scaling_factor = load_model(hybrid_mat, os.path.join(args.checkpoints_dir, args.hybrid_checkpoint_name))
+    scene.radio_material_callable = hybrid_mat
+
+    power_err, ds_err = evaluate_errors(
+        scene,
+        scaling_factor,
+        params,
+        test_set,
+        args.batch_size,
+        args.test_set_size,
+        args.num_subcarriers,
+        args.bandwidth,
+        scattering=False,
+    )
+    return summarize_errors(power_err, ds_err)
+
+
 def to_markdown_table(rows):
     headers = [
         "split",
@@ -204,6 +241,14 @@ def parse_args():
 
     p.add_argument("--shuffle-seed", type=int, default=42)
     p.add_argument("--spatial-axis", type=int, default=1)
+    p.add_argument("--hybrid-checkpoint-name", type=str, default="")
+    p.add_argument("--hybrid-embedding-size", type=int, default=30)
+    p.add_argument("--hybrid-pos-encoding-size", type=int, default=6)
+    p.add_argument("--hybrid-object-embedding-size", type=int, default=8)
+    p.add_argument("--hybrid-hidden-units", type=int, default=64)
+    p.add_argument("--hybrid-hidden-layers", type=int, default=2)
+    p.add_argument("--hybrid-residual-scale-eps", type=float, default=0.15)
+    p.add_argument("--hybrid-residual-scale-sigma", type=float, default=0.15)
     return p.parse_args()
 
 
@@ -224,6 +269,8 @@ def main():
         "Learned Materials": eval_learned,
         "Neural Materials": eval_neural,
     }
+    if args.hybrid_checkpoint_name:
+        model_fns["Hybrid Materials"] = eval_hybrid
 
     rows = []
     for split_name, split_mode in split_cfg.items():

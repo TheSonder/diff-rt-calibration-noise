@@ -3,6 +3,7 @@ import csv
 import json
 import os
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,21 +27,38 @@ from utils import (
 )
 from trainable_materials import TrainableMaterials
 from neural_materials import NeuralMaterials
+from hybrid_materials import HybridMaterials
 
 
 @dataclass
 class ModelCfg:
     key: str
-    notebook: str
+    train_target: str
+    train_kind: str
     base_name: str
     batch_size: int
 
 
-MODEL_CFGS = [
-    ModelCfg(key="itu", notebook="ITU_Materials.ipynb", base_name="itu_materials", batch_size=8),
-    ModelCfg(key="learned", notebook="Learned_Materials.ipynb", base_name="learned_materials", batch_size=8),
-    ModelCfg(key="neural", notebook="Neural_Materials.ipynb", base_name="neural_materials", batch_size=4),
+BASE_MODEL_CFGS = [
+    ModelCfg(key="itu", train_target="ITU_Materials.ipynb", train_kind="notebook", base_name="itu_materials", batch_size=8),
+    ModelCfg(key="learned", train_target="Learned_Materials.ipynb", train_kind="notebook", base_name="learned_materials", batch_size=8),
+    ModelCfg(key="neural", train_target="Neural_Materials.ipynb", train_kind="notebook", base_name="neural_materials", batch_size=4),
 ]
+
+HYBRID_MODEL_CFG = ModelCfg(
+    key="hybrid",
+    train_target="train_hybrid_materials.py",
+    train_kind="script",
+    base_name="hybrid_materials",
+    batch_size=4,
+)
+
+
+def build_model_cfgs(include_hybrid: bool):
+    cfgs = list(BASE_MODEL_CFGS)
+    if include_hybrid:
+        cfgs.append(HYBRID_MODEL_CFG)
+    return cfgs
 
 
 def run_cmd(cmd, cwd=None, env=None):
@@ -63,6 +81,25 @@ def execute_notebook(notebooks_dir, notebook_name, env):
         "--ExecutePreprocessor.timeout=-1",
     ]
     run_cmd(cmd, cwd=str(notebooks_dir), env=env)
+
+
+def execute_python_script(code_dir, script_name, env):
+    python_bin = env.get("PYTHON_BIN", sys.executable or "python")
+    cmd = [python_bin, script_name]
+    run_cmd(cmd, cwd=str(code_dir), env=env)
+
+
+def hybrid_model_kwargs_from_args(args):
+    return {
+        "embedding_size": args.hybrid_embedding_size,
+        "pos_encoding_size": args.hybrid_pos_encoding_size,
+        "object_embedding_size": args.hybrid_object_embedding_size,
+        "residual_hidden_units": args.hybrid_hidden_units,
+        "residual_hidden_layers": args.hybrid_hidden_layers,
+        "residual_scale_eps": args.hybrid_residual_scale_eps,
+        "residual_scale_sigma": args.hybrid_residual_scale_sigma,
+        "learn_scattering": False,
+    }
 
 
 def build_test_set(dataset_filename, dataset_size, training_set_size, validation_set_size, test_set_size, split_mode, shuffle_seed, spatial_axis):
@@ -128,7 +165,7 @@ def evaluate_errors(scene, scaling_factor, params, test_set, batch_size, test_se
     }
 
 
-def eval_model(model_key, ckpt_path, params, test_set, eval_batch_size, test_set_size, num_subcarriers, bandwidth):
+def eval_model(model_key, ckpt_path, params, test_set, eval_batch_size, test_set_size, num_subcarriers, bandwidth, hybrid_kwargs):
     scene = init_scene(params["scene_name"], use_tx_array=True)
     place_transmitter_arrays(scene, [1, 2])
     instantiate_receivers(scene, eval_batch_size)
@@ -149,6 +186,12 @@ def eval_model(model_key, ckpt_path, params, test_set, eval_batch_size, test_set
     elif model_key == "neural":
         mat = NeuralMaterials(scene, learn_scattering=False)
         mat(tf.zeros([1], tf.int32), tf.zeros([1, 3]))
+        scaling_factor = load_model(mat, ckpt_path)
+        scene.radio_material_callable = mat
+    elif model_key == "hybrid":
+        num_objects = len(scene.objects)
+        mat = HybridMaterials(scene, num_objects=num_objects, **hybrid_kwargs)
+        mat(tf.zeros([1], tf.int32), tf.zeros([1, 3], tf.float32))
         scaling_factor = load_model(mat, ckpt_path)
         scene.radio_material_callable = mat
     else:
@@ -204,6 +247,17 @@ def parse_args():
     p.add_argument("--use-uncertainty-aware-loss", action="store_true")
     p.add_argument("--uncertainty-min-weight", type=float, default=0.25)
     p.add_argument("--uncertainty-max-weight", type=float, default=4.0)
+    p.add_argument("--include-hybrid", action="store_true")
+    p.add_argument("--hybrid-init-from-learned", action="store_true", default=True)
+    p.add_argument("--hybrid-no-init-from-learned", dest="hybrid_init_from_learned", action="store_false")
+    p.add_argument("--hybrid-embedding-size", type=int, default=30)
+    p.add_argument("--hybrid-pos-encoding-size", type=int, default=6)
+    p.add_argument("--hybrid-object-embedding-size", type=int, default=8)
+    p.add_argument("--hybrid-hidden-units", type=int, default=64)
+    p.add_argument("--hybrid-hidden-layers", type=int, default=2)
+    p.add_argument("--hybrid-residual-scale-eps", type=float, default=0.15)
+    p.add_argument("--hybrid-residual-scale-sigma", type=float, default=0.15)
+    p.add_argument("--hybrid-lambda-residual-reg", type=float, default=1e-4)
 
     p.add_argument("--output-dir", type=str, default="/home/sonder/Project/rt_diffusion_cir/outputs/diff_rt_retrain")
     p.add_argument("--training-tag", type=str, default="")
@@ -218,9 +272,12 @@ def main():
     # utils.init_scene uses relative paths (../scenes/...), so anchor cwd at code/.
     os.chdir(str(repo / "code"))
     notebooks_dir = repo / "notebooks"
+    code_dir = repo / "code"
     ckpt_dir = repo / "checkpoints"
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    model_cfgs = build_model_cfgs(args.include_hybrid)
+    hybrid_kwargs = hybrid_model_kwargs_from_args(args)
 
     seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
 
@@ -239,7 +296,7 @@ def main():
     plan_rows = []
     for split_mode in split_modes:
         for seed in seeds:
-            for cfg in MODEL_CFGS:
+            for cfg in model_cfgs:
                 bs = cfg.batch_size
                 if args.equal_sample_budget:
                     steps = int(round(args.base_iterations * (8.0 / bs)))
@@ -252,6 +309,8 @@ def main():
                     "seed": seed,
                     "model": cfg.key,
                     "training_name": train_name,
+                    "train_kind": cfg.train_kind,
+                    "train_target": cfg.train_target,
                     "batch_size": bs,
                     "num_iterations": steps,
                     "lambda_ds_loss": args.lambda_ds_loss,
@@ -260,6 +319,7 @@ def main():
                     "use_uncertainty_aware_loss": bool(args.use_uncertainty_aware_loss),
                     "uncertainty_min_weight": args.uncertainty_min_weight,
                     "uncertainty_max_weight": args.uncertainty_max_weight,
+                    "hybrid_lambda_residual_reg": args.hybrid_lambda_residual_reg,
                     "ckpt_path": str(ckpt_path),
                 })
 
@@ -284,11 +344,28 @@ def main():
             env["USE_UNCERTAINTY_AWARE_LOSS"] = "1" if row["use_uncertainty_aware_loss"] else "0"
             env["UNCERTAINTY_MIN_WEIGHT"] = str(row["uncertainty_min_weight"])
             env["UNCERTAINTY_MAX_WEIGHT"] = str(row["uncertainty_max_weight"])
+            env["HYBRID_INIT_FROM_LEARNED"] = "1" if args.hybrid_init_from_learned else "0"
+            env["HYBRID_EMBEDDING_SIZE"] = str(args.hybrid_embedding_size)
+            env["HYBRID_POS_ENCODING_SIZE"] = str(args.hybrid_pos_encoding_size)
+            env["HYBRID_OBJECT_EMBEDDING_SIZE"] = str(args.hybrid_object_embedding_size)
+            env["HYBRID_HIDDEN_UNITS"] = str(args.hybrid_hidden_units)
+            env["HYBRID_HIDDEN_LAYERS"] = str(args.hybrid_hidden_layers)
+            env["HYBRID_RESIDUAL_SCALE_EPS"] = str(args.hybrid_residual_scale_eps)
+            env["HYBRID_RESIDUAL_SCALE_SIGMA"] = str(args.hybrid_residual_scale_sigma)
+            env["LAMBDA_HYBRID_RESIDUAL_REG"] = str(args.hybrid_lambda_residual_reg)
+            if row["model"] == "hybrid":
+                env["HYBRID_BASE_CKPT"] = str(ckpt_dir / f"learned_materials_{row['split_mode']}_s{row['seed']}")
             env["TF_GPU_ALLOCATOR"] = "cuda_malloc_async"
             env["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
             print("[train]", row, flush=True)
-            execute_notebook(notebooks_dir, next(c.notebook for c in MODEL_CFGS if c.key == row["model"]), env)
+            cfg = next(c for c in model_cfgs if c.key == row["model"])
+            if cfg.train_kind == "notebook":
+                execute_notebook(notebooks_dir, cfg.train_target, env)
+            elif cfg.train_kind == "script":
+                execute_python_script(code_dir, cfg.train_target, env)
+            else:
+                raise ValueError(f"unsupported train kind: {cfg.train_kind}")
 
     eval_rows = []
     for split_mode in split_modes:
@@ -304,7 +381,7 @@ def main():
         )
 
         for seed in seeds:
-            for cfg in MODEL_CFGS:
+            for cfg in model_cfgs:
                 train_name = f"{cfg.base_name}{tag_part}_{split_mode}_s{seed}"
                 ckpt_path = ckpt_dir / train_name
                 if not ckpt_path.exists():
@@ -321,6 +398,7 @@ def main():
                     args.test_set_size,
                     args.num_subcarriers,
                     args.bandwidth,
+                    hybrid_kwargs,
                 )
                 dt = time.time() - t0
                 row = {
@@ -345,7 +423,7 @@ def main():
     sig_rows = []
     metrics_to_test = ["power_ale_mean_db", "ds_rae_mean"]
 
-    for model in [c.key for c in MODEL_CFGS]:
+    for model in [c.key for c in model_cfgs]:
         model_rows = [r for r in eval_rows if r["model"] == model]
         by_seed = {}
         for r in model_rows:
@@ -391,7 +469,11 @@ def main():
             "use_uncertainty_aware_loss": bool(args.use_uncertainty_aware_loss),
             "uncertainty_min_weight": args.uncertainty_min_weight,
             "uncertainty_max_weight": args.uncertainty_max_weight,
+            "hybrid_lambda_residual_reg": args.hybrid_lambda_residual_reg,
         },
+        "include_hybrid": bool(args.include_hybrid),
+        "hybrid_config": hybrid_kwargs,
+        "hybrid_init_from_learned": bool(args.hybrid_init_from_learned),
         "training_tag": tag,
         "eval_csv": str(eval_csv),
         "sig_json": str(sig_json),
