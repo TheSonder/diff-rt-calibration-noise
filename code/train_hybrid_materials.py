@@ -70,15 +70,16 @@ def main():
     use_uncertainty_aware_loss = get_env_bool("USE_UNCERTAINTY_AWARE_LOSS", False)
     uncertainty_min_weight = get_env_float("UNCERTAINTY_MIN_WEIGHT", 0.25)
     uncertainty_max_weight = get_env_float("UNCERTAINTY_MAX_WEIGHT", 4.0)
-    lambda_residual_reg = get_env_float("LAMBDA_HYBRID_RESIDUAL_REG", 1e-4)
+    lambda_residual_reg = get_env_float("LAMBDA_HYBRID_RESIDUAL_REG", 1e-3)
+    hybrid_freeze_base_steps = get_env_int("HYBRID_FREEZE_BASE_STEPS", 2000)
+    hybrid_finetune_base_lr_scale = get_env_float("HYBRID_FINETUNE_BASE_LR_SCALE", 0.2)
 
     hybrid_embedding_size = get_env_int("HYBRID_EMBEDDING_SIZE", 30)
     hybrid_pos_encoding_size = get_env_int("HYBRID_POS_ENCODING_SIZE", 6)
     hybrid_object_embedding_size = get_env_int("HYBRID_OBJECT_EMBEDDING_SIZE", 8)
     hybrid_hidden_units = get_env_int("HYBRID_HIDDEN_UNITS", 64)
     hybrid_hidden_layers = get_env_int("HYBRID_HIDDEN_LAYERS", 2)
-    hybrid_residual_scale_eps = get_env_float("HYBRID_RESIDUAL_SCALE_EPS", 0.15)
-    hybrid_residual_scale_sigma = get_env_float("HYBRID_RESIDUAL_SCALE_SIGMA", 0.15)
+    hybrid_residual_scale_sigma = get_env_float("HYBRID_RESIDUAL_SCALE_SIGMA", 0.08)
     hybrid_init_from_learned = get_env_bool("HYBRID_INIT_FROM_LEARNED", True)
     hybrid_base_ckpt = os.environ.get("HYBRID_BASE_CKPT", "")
 
@@ -121,7 +122,6 @@ def main():
         object_embedding_size=hybrid_object_embedding_size,
         residual_hidden_units=hybrid_hidden_units,
         residual_hidden_layers=hybrid_hidden_layers,
-        residual_scale_eps=hybrid_residual_scale_eps,
         residual_scale_sigma=hybrid_residual_scale_sigma,
         learn_scattering=False,
     )
@@ -136,58 +136,81 @@ def main():
         print(f"[warm-start] loaded base branch from {hybrid_base_ckpt}")
     elif hybrid_init_from_learned:
         print(f"[warm-start] skipped, missing checkpoint: {hybrid_base_ckpt}")
+    print(
+        "[hybrid-v3] sigma-only local residual "
+        f"(sigma_scale={hybrid_residual_scale_sigma}, "
+        f"lambda_residual_reg={lambda_residual_reg}, "
+        f"freeze_base_steps={hybrid_freeze_base_steps}, "
+        f"finetune_base_lr_scale={hybrid_finetune_base_lr_scale})"
+    )
 
     current_time = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     train_log_dir = os.path.join("../tb_logs/", training_name, current_time)
     train_summary_writer = tf.summary.create_file_writer(train_log_dir)
     weights_filename = os.path.join("../checkpoints/", training_name)
+    residual_vars = hybrid_mat.residual_trainable_variables()
+    base_vars = hybrid_mat.base_trainable_variables()
+    optimizer.build(residual_vars + base_vars)
 
     @tf.function
-    def training_step(rx_pos, h_meas, traced_paths):
+    def _forward_losses(rx_pos, h_meas, traced_paths):
         set_receiver_positions(scene, rx_pos)
         traced_paths = tensor_dicts_to_traced_paths(scene, traced_paths)
-
-        with tf.GradientTape() as tape:
-            paths = scene.compute_fields(
-                *traced_paths,
-                scat_random_phases=False,
-                check_scene=False,
-            )
-            a, tau = paths.cir(scattering=False)
-            h_rt = cir_to_ofdm_channel(frequencies, a, tau)
-            h_rt = tf.squeeze(h_rt, axis=[0, 2, 5])
-            h_rt /= tf.complex(tf.sqrt(tf.cast(num_subcarriers, tf.float32)), 0.0)
-
-            scaling_factor.assign(delta * scaling_factor + (1 - delta) * mse_power_scaling_factor(h_rt, h_meas))
-            h_meas_scaled = h_meas * tf.complex(tf.sqrt(scaling_factor), 0.0)
-
-            h_rt_flat = sionna.utils.flatten_dims(h_rt, 3, 0)
-            h_meas_flat = sionna.utils.flatten_dims(h_meas_scaled, 3, 0)
-            loss_main, loss_ds, loss_pow, loss_path, loss_weight_mean = calibration_composite_loss(
-                h_rt_flat,
-                h_meas_flat,
-                lambda_ds=lambda_ds_loss,
-                lambda_pow=lambda_pow_loss,
-                lambda_path=lambda_path_loss,
-                use_uncertainty_aware=use_uncertainty_aware_loss,
-                uncertainty_min_weight=uncertainty_min_weight,
-                uncertainty_max_weight=uncertainty_max_weight,
-            )
-            loss_residual_reg = hybrid_mat.residual_parameter_l2()
-            loss_total = loss_main + lambda_residual_reg * loss_residual_reg
-
-        variables = hybrid_mat.trainable_variables
-        grads = tape.gradient(loss_total, variables, unconnected_gradients=tf.UnconnectedGradients.ZERO)
-        optimizer.apply_gradients(zip(grads, variables))
-        return (
-            loss_total,
-            loss_ds,
-            loss_pow,
-            loss_path,
-            loss_weight_mean,
-            loss_residual_reg,
-            tf.identity(scaling_factor),
+        paths = scene.compute_fields(
+            *traced_paths,
+            scat_random_phases=False,
+            check_scene=False,
         )
+        a, tau = paths.cir(scattering=False)
+        h_rt = cir_to_ofdm_channel(frequencies, a, tau)
+        h_rt = tf.squeeze(h_rt, axis=[0, 2, 5])
+        h_rt /= tf.complex(tf.sqrt(tf.cast(num_subcarriers, tf.float32)), 0.0)
+
+        scaling_factor.assign(delta * scaling_factor + (1 - delta) * mse_power_scaling_factor(h_rt, h_meas))
+        h_meas_scaled = h_meas * tf.complex(tf.sqrt(scaling_factor), 0.0)
+
+        h_rt_flat = sionna.utils.flatten_dims(h_rt, 3, 0)
+        h_meas_flat = sionna.utils.flatten_dims(h_meas_scaled, 3, 0)
+        loss_main, loss_ds, loss_pow, loss_path, loss_weight_mean = calibration_composite_loss(
+            h_rt_flat,
+            h_meas_flat,
+            lambda_ds=lambda_ds_loss,
+            lambda_pow=lambda_pow_loss,
+            lambda_path=lambda_path_loss,
+            use_uncertainty_aware=use_uncertainty_aware_loss,
+            uncertainty_min_weight=uncertainty_min_weight,
+            uncertainty_max_weight=uncertainty_max_weight,
+        )
+        loss_residual_reg = hybrid_mat.residual_parameter_l2()
+        loss_total = loss_main + lambda_residual_reg * loss_residual_reg
+        return loss_total, loss_ds, loss_pow, loss_path, loss_weight_mean, loss_residual_reg
+
+    @tf.function
+    def training_step_residual(rx_pos, h_meas, traced_paths):
+        with tf.GradientTape() as tape:
+            losses = _forward_losses(rx_pos, h_meas, traced_paths)
+
+        grads = tape.gradient(losses[0], residual_vars, unconnected_gradients=tf.UnconnectedGradients.ZERO)
+        optimizer.apply_gradients(zip(grads, residual_vars))
+        return (*losses, tf.identity(scaling_factor))
+
+    @tf.function
+    def training_step_finetune(rx_pos, h_meas, traced_paths):
+        with tf.GradientTape(persistent=True) as tape:
+            losses = _forward_losses(rx_pos, h_meas, traced_paths)
+
+        residual_grads = tape.gradient(losses[0], residual_vars, unconnected_gradients=tf.UnconnectedGradients.ZERO)
+        base_grads = tape.gradient(losses[0], base_vars, unconnected_gradients=tf.UnconnectedGradients.ZERO)
+        del tape
+        if hybrid_finetune_base_lr_scale != 1.0:
+            base_grads = [
+                None if g is None else g * hybrid_finetune_base_lr_scale
+                for g in base_grads
+            ]
+        optimizer.apply_gradients(
+            list(zip(residual_grads, residual_vars)) + list(zip(base_grads, base_vars))
+        )
+        return (*losses, tf.identity(scaling_factor))
 
     @tf.function
     def evaluation_step(rx_pos, h_meas, traced_paths, scaling_factor_value):
@@ -217,14 +240,16 @@ def main():
             continue
         traced_paths = batchify(traced_paths)
 
-        loss_total, loss_ds, loss_pow, loss_path, loss_weight_mean, loss_residual_reg, scaling_factor_value = training_step(
-            rx_pos,
-            h_meas,
-            traced_paths,
-        )
+        in_residual_phase = step < hybrid_freeze_base_steps
+        if in_residual_phase:
+            tr_out = training_step_residual(rx_pos, h_meas, traced_paths)
+        else:
+            tr_out = training_step_finetune(rx_pos, h_meas, traced_paths)
+        loss_total, loss_ds, loss_pow, loss_path, loss_weight_mean, loss_residual_reg, scaling_factor_value = tr_out
 
         if (step % 100) == 0:
             with train_summary_writer.as_default():
+                tf.summary.scalar("phase_residual_only", float(in_residual_phase), step=step)
                 tf.summary.scalar("loss_total_training", loss_total.numpy(), step=step)
                 tf.summary.scalar("loss_ds_training", loss_ds.numpy(), step=step)
                 tf.summary.scalar("loss_pow_training", loss_pow.numpy(), step=step)

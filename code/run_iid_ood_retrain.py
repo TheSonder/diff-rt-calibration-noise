@@ -61,6 +61,21 @@ def build_model_cfgs(include_hybrid: bool):
     return cfgs
 
 
+def filter_model_cfgs(model_cfgs, models_arg):
+    if not models_arg.strip():
+        return model_cfgs
+
+    selected_keys = {part.strip().lower() for part in models_arg.split(",") if part.strip()}
+    cfgs = [cfg for cfg in model_cfgs if cfg.key in selected_keys]
+    if not cfgs:
+        raise ValueError(f"--models selected no known models: {models_arg}")
+
+    missing = selected_keys - {cfg.key for cfg in cfgs}
+    if missing:
+        raise ValueError(f"--models contains unknown models: {sorted(missing)}")
+    return cfgs
+
+
 def run_cmd(cmd, cwd=None, env=None):
     print("[cmd]", " ".join(cmd), flush=True)
     t0 = time.time()
@@ -96,7 +111,6 @@ def hybrid_model_kwargs_from_args(args):
         "object_embedding_size": args.hybrid_object_embedding_size,
         "residual_hidden_units": args.hybrid_hidden_units,
         "residual_hidden_layers": args.hybrid_hidden_layers,
-        "residual_scale_eps": args.hybrid_residual_scale_eps,
         "residual_scale_sigma": args.hybrid_residual_scale_sigma,
         "learn_scattering": False,
     }
@@ -248,6 +262,7 @@ def parse_args():
     p.add_argument("--uncertainty-min-weight", type=float, default=0.25)
     p.add_argument("--uncertainty-max-weight", type=float, default=4.0)
     p.add_argument("--include-hybrid", action="store_true")
+    p.add_argument("--models", type=str, default="")
     p.add_argument("--hybrid-init-from-learned", action="store_true", default=True)
     p.add_argument("--hybrid-no-init-from-learned", dest="hybrid_init_from_learned", action="store_false")
     p.add_argument("--hybrid-embedding-size", type=int, default=30)
@@ -255,9 +270,10 @@ def parse_args():
     p.add_argument("--hybrid-object-embedding-size", type=int, default=8)
     p.add_argument("--hybrid-hidden-units", type=int, default=64)
     p.add_argument("--hybrid-hidden-layers", type=int, default=2)
-    p.add_argument("--hybrid-residual-scale-eps", type=float, default=0.15)
-    p.add_argument("--hybrid-residual-scale-sigma", type=float, default=0.15)
-    p.add_argument("--hybrid-lambda-residual-reg", type=float, default=1e-4)
+    p.add_argument("--hybrid-residual-scale-sigma", type=float, default=0.08)
+    p.add_argument("--hybrid-lambda-residual-reg", type=float, default=1e-3)
+    p.add_argument("--hybrid-freeze-base-steps", type=int, default=2000)
+    p.add_argument("--hybrid-finetune-base-lr-scale", type=float, default=0.2)
 
     p.add_argument("--output-dir", type=str, default="/home/sonder/Project/rt_diffusion_cir/outputs/diff_rt_retrain")
     p.add_argument("--training-tag", type=str, default="")
@@ -276,7 +292,7 @@ def main():
     ckpt_dir = repo / "checkpoints"
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    model_cfgs = build_model_cfgs(args.include_hybrid)
+    model_cfgs = filter_model_cfgs(build_model_cfgs(args.include_hybrid), args.models)
     hybrid_kwargs = hybrid_model_kwargs_from_args(args)
 
     seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
@@ -320,6 +336,8 @@ def main():
                     "uncertainty_min_weight": args.uncertainty_min_weight,
                     "uncertainty_max_weight": args.uncertainty_max_weight,
                     "hybrid_lambda_residual_reg": args.hybrid_lambda_residual_reg,
+                    "hybrid_freeze_base_steps": args.hybrid_freeze_base_steps,
+                    "hybrid_finetune_base_lr_scale": args.hybrid_finetune_base_lr_scale,
                     "ckpt_path": str(ckpt_path),
                 })
 
@@ -350,9 +368,10 @@ def main():
             env["HYBRID_OBJECT_EMBEDDING_SIZE"] = str(args.hybrid_object_embedding_size)
             env["HYBRID_HIDDEN_UNITS"] = str(args.hybrid_hidden_units)
             env["HYBRID_HIDDEN_LAYERS"] = str(args.hybrid_hidden_layers)
-            env["HYBRID_RESIDUAL_SCALE_EPS"] = str(args.hybrid_residual_scale_eps)
             env["HYBRID_RESIDUAL_SCALE_SIGMA"] = str(args.hybrid_residual_scale_sigma)
             env["LAMBDA_HYBRID_RESIDUAL_REG"] = str(args.hybrid_lambda_residual_reg)
+            env["HYBRID_FREEZE_BASE_STEPS"] = str(args.hybrid_freeze_base_steps)
+            env["HYBRID_FINETUNE_BASE_LR_SCALE"] = str(args.hybrid_finetune_base_lr_scale)
             if row["model"] == "hybrid":
                 env["HYBRID_BASE_CKPT"] = str(ckpt_dir / f"learned_materials_{row['split_mode']}_s{row['seed']}")
             env["TF_GPU_ALLOCATOR"] = "cuda_malloc_async"
@@ -470,6 +489,8 @@ def main():
             "uncertainty_min_weight": args.uncertainty_min_weight,
             "uncertainty_max_weight": args.uncertainty_max_weight,
             "hybrid_lambda_residual_reg": args.hybrid_lambda_residual_reg,
+            "hybrid_freeze_base_steps": args.hybrid_freeze_base_steps,
+            "hybrid_finetune_base_lr_scale": args.hybrid_finetune_base_lr_scale,
         },
         "include_hybrid": bool(args.include_hybrid),
         "hybrid_config": hybrid_kwargs,

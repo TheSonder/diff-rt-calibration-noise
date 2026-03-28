@@ -173,7 +173,6 @@ def eval_hybrid(params, test_set, args):
         object_embedding_size=args.hybrid_object_embedding_size,
         residual_hidden_units=args.hybrid_hidden_units,
         residual_hidden_layers=args.hybrid_hidden_layers,
-        residual_scale_eps=args.hybrid_residual_scale_eps,
         residual_scale_sigma=args.hybrid_residual_scale_sigma,
         learn_scattering=False,
     )
@@ -247,8 +246,7 @@ def parse_args():
     p.add_argument("--hybrid-object-embedding-size", type=int, default=8)
     p.add_argument("--hybrid-hidden-units", type=int, default=64)
     p.add_argument("--hybrid-hidden-layers", type=int, default=2)
-    p.add_argument("--hybrid-residual-scale-eps", type=float, default=0.15)
-    p.add_argument("--hybrid-residual-scale-sigma", type=float, default=0.15)
+    p.add_argument("--hybrid-residual-scale-sigma", type=float, default=0.08)
     return p.parse_args()
 
 
