@@ -70,7 +70,8 @@ def main():
     use_uncertainty_aware_loss = get_env_bool("USE_UNCERTAINTY_AWARE_LOSS", False)
     uncertainty_min_weight = get_env_float("UNCERTAINTY_MIN_WEIGHT", 0.25)
     uncertainty_max_weight = get_env_float("UNCERTAINTY_MAX_WEIGHT", 4.0)
-    lambda_residual_reg = get_env_float("LAMBDA_HYBRID_RESIDUAL_REG", 1e-3)
+    lambda_residual_reg = get_env_float("LAMBDA_HYBRID_RESIDUAL_REG", 1e-4)
+    lambda_gate_reg = get_env_float("LAMBDA_HYBRID_GATE_REG", 5e-4)
     hybrid_freeze_base_steps = get_env_int("HYBRID_FREEZE_BASE_STEPS", 2000)
     hybrid_finetune_base_lr_scale = get_env_float("HYBRID_FINETUNE_BASE_LR_SCALE", 0.2)
 
@@ -79,7 +80,9 @@ def main():
     hybrid_object_embedding_size = get_env_int("HYBRID_OBJECT_EMBEDDING_SIZE", 8)
     hybrid_hidden_units = get_env_int("HYBRID_HIDDEN_UNITS", 64)
     hybrid_hidden_layers = get_env_int("HYBRID_HIDDEN_LAYERS", 2)
-    hybrid_residual_scale_sigma = get_env_float("HYBRID_RESIDUAL_SCALE_SIGMA", 0.08)
+    hybrid_residual_scale_eps = get_env_float("HYBRID_RESIDUAL_SCALE_EPS", 0.15)
+    hybrid_residual_scale_sigma = get_env_float("HYBRID_RESIDUAL_SCALE_SIGMA", 0.15)
+    hybrid_gate_bias_init = get_env_float("HYBRID_GATE_BIAS_INIT", -2.0)
     hybrid_init_from_learned = get_env_bool("HYBRID_INIT_FROM_LEARNED", True)
     hybrid_base_ckpt = os.environ.get("HYBRID_BASE_CKPT", "")
 
@@ -122,7 +125,9 @@ def main():
         object_embedding_size=hybrid_object_embedding_size,
         residual_hidden_units=hybrid_hidden_units,
         residual_hidden_layers=hybrid_hidden_layers,
+        residual_scale_eps=hybrid_residual_scale_eps,
         residual_scale_sigma=hybrid_residual_scale_sigma,
+        gate_bias_init=hybrid_gate_bias_init,
         learn_scattering=False,
     )
     hybrid_mat(tf.zeros([1], tf.int32), tf.zeros([1, 3], tf.float32))
@@ -137,9 +142,13 @@ def main():
     elif hybrid_init_from_learned:
         print(f"[warm-start] skipped, missing checkpoint: {hybrid_base_ckpt}")
     print(
-        "[hybrid-v3] sigma-only local residual "
-        f"(sigma_scale={hybrid_residual_scale_sigma}, "
+        "[hybrid-v5] sparse gated residual "
+        f"(object_embedding_size={hybrid_object_embedding_size}, "
+        f"eps_scale={hybrid_residual_scale_eps}, "
+        f"sigma_scale={hybrid_residual_scale_sigma}, "
         f"lambda_residual_reg={lambda_residual_reg}, "
+        f"lambda_gate_reg={lambda_gate_reg}, "
+        f"gate_bias_init={hybrid_gate_bias_init}, "
         f"freeze_base_steps={hybrid_freeze_base_steps}, "
         f"finetune_base_lr_scale={hybrid_finetune_base_lr_scale})"
     )
@@ -182,8 +191,9 @@ def main():
             uncertainty_max_weight=uncertainty_max_weight,
         )
         loss_residual_reg = hybrid_mat.residual_parameter_l2()
-        loss_total = loss_main + lambda_residual_reg * loss_residual_reg
-        return loss_total, loss_ds, loss_pow, loss_path, loss_weight_mean, loss_residual_reg
+        loss_gate_reg = hybrid_mat.gate_parameter_l1()
+        loss_total = loss_main + lambda_residual_reg * loss_residual_reg + lambda_gate_reg * loss_gate_reg
+        return loss_total, loss_ds, loss_pow, loss_path, loss_weight_mean, loss_residual_reg, loss_gate_reg
 
     @tf.function
     def training_step_residual(rx_pos, h_meas, traced_paths):
@@ -245,7 +255,7 @@ def main():
             tr_out = training_step_residual(rx_pos, h_meas, traced_paths)
         else:
             tr_out = training_step_finetune(rx_pos, h_meas, traced_paths)
-        loss_total, loss_ds, loss_pow, loss_path, loss_weight_mean, loss_residual_reg, scaling_factor_value = tr_out
+        loss_total, loss_ds, loss_pow, loss_path, loss_weight_mean, loss_residual_reg, loss_gate_reg, scaling_factor_value = tr_out
 
         if (step % 100) == 0:
             with train_summary_writer.as_default():
@@ -256,6 +266,7 @@ def main():
                 tf.summary.scalar("loss_path_training", loss_path.numpy(), step=step)
                 tf.summary.scalar("loss_weight_mean_training", loss_weight_mean.numpy(), step=step)
                 tf.summary.scalar("loss_residual_reg_training", loss_residual_reg.numpy(), step=step)
+                tf.summary.scalar("loss_gate_reg_training", loss_gate_reg.numpy(), step=step)
                 tf.summary.scalar("scaling_factor", scaling_factor_value.numpy(), step=step)
                 save_model(scene.radio_material_callable, weights_filename, scaling_factor=float(scaling_factor_value.numpy()))
 
